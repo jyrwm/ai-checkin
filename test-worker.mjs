@@ -426,7 +426,69 @@ console.log('== 9. ms 魔搭签到（login/info 触发 + transactions 验证）=
     if (u.includes('/openapi/v1/magicubes/transactions')) return txOf(earnToday);
     return jsonRes({ success: false, message: 'unexpected: ' + u });
   };
-  
+  try {
+    await env.KV.put('ms:index:accounts', JSON.stringify([{ id: 'ms-1', label: '魔搭A', createdAt: Date.now() }]));
+    await env.KV.put('ms:acct:ms-1', await sealLocal('modelscope-magicube/v1/account', { id: 'ms-1', label: '魔搭A', token: 'ms-test-token-0001' }));
+    const runRes = await worker.fetch(req('/ms/api/run?force=1', { 'X-Admin-Token': ADMIN_HDR }, 'POST'), env, ctx);
+    const run = await runRes.json();
+    const r0 = run.results && run.results[0];
+    check('ms run claimed credit=250（200+50，CONSUME 不计）', !!r0 && r0.state === 'checked' && r0.kind === 'claimed' && r0.credit === 250, JSON.stringify(r0 || run));
+    check('ms 消息含规则名（daily_active + aliyun_bindlogin）', !!r0 && String(r0.msg || '').includes('daily_active') && String(r0.msg || '').includes('aliyun_bindlogin'), String((r0 || {}).msg));
+    const listRes = await worker.fetch(req('/ms/api/list', { 'X-Admin-Token': ADMIN_HDR }), env, ctx);
+    const list = await listRes.json();
+    const row = list.accounts && list.accounts[0];
+    check('ms list 回传 lastCredit=250 / signedToday=true', !!row && row.lastCredit === 250 && row.signedToday === true, JSON.stringify(row || list));
+    
+    
+    
+
+    /* ── B. 令牌失效：401 → fatal → lastState=token_dead ── */
+    globalThis.fetch = async (url) => {
+      const u = String(url instanceof Request ? url.url : url);
+      if (u.includes('/api/v1/users/login/info')) return jsonRes({ success: false, message: 'unauthorized' }, 401);
+      return jsonRes({});
+    };
+    await env.KV.put('ms:acct:ms-1', await sealLocal('modelscope-magicube/v1/account', { id: 'ms-1', label: '魔搭A', token: 'ms-test-token-0001' }));
+    const deadRes = await worker.fetch(req('/ms/api/run?force=1', { 'X-Admin-Token': ADMIN_HDR }, 'POST'), env, ctx);
+    const dead = await deadRes.json();
+    const r1 = dead.results && dead.results[0];
+    check('ms 401 → token_dead', !!r1 && r1.state === 'token_dead' && r1.kind === 'failed', JSON.stringify(r1 || dead));
+
+    /* ── C. 当日无进账 → error + cooldown，冷却期内二次 run 被挡 ── */
+    globalThis.fetch = async (url) => {
+      const u = String(url instanceof Request ? url.url : url);
+      if (u.includes('/api/v1/users/login/info')) return okLogin();
+      if (u.includes('/openapi/v1/magicubes/transactions')) return txOf([{ type: 'EARN', amount: 250, createTime: '2026-12-19 09:30', ruleKey: 'daily_active' }]);
+      return jsonRes({});
+    };
+    await env.KV.put('ms:acct:ms-1', await sealLocal('modelscope-magicube/v1/account', { id: 'ms-1', label: '魔搭A', token: 'ms-test-token-0001' }));
+    const c1 = await (await worker.fetch(req('/ms/api/run?force=1', { 'X-Admin-Token': ADMIN_HDR }, 'POST'), env, ctx)).json();
+    const r2 = c1.results && c1.results[0];
+    check('ms 无当日进账 → error', !!r2 && r2.state === 'error' && r2.kind === 'failed', JSON.stringify(r2 || c1));
+    check('ms 消息带「稍后自动重试」', !!r2 && String(r2.msg || '').includes('稍后自动重试'), String((r2 || {}).msg));
+    /* 冷却挡的是无 force 的常规 run（force=1 按设计绕过冷却） */
+    const c2 = await (await worker.fetch(req('/ms/api/run', { 'X-Admin-Token': ADMIN_HDR }, 'POST'), env, ctx)).json();
+    const r3 = c2.results && c2.results[0];
+    check('ms 冷却期内二次 run → cooldown', !!r3 && r3.state === 'cooldown', JSON.stringify(r3 || c2));
+
+    /* ── D. 令牌录入：格式校验 / 先验证再落库 / 同 token 去重 ── */
+    globalThis.fetch = async (url) => {
+      const u = String(url instanceof Request ? url.url : url);
+      if (u.includes('/api/v1/users/login/info')) return okLogin();
+      return jsonRes({});
+    };
+    const bad = await worker.fetch(new Request('https://checkin.example.test/ms/api/login/start', { method: 'POST', headers: { 'X-Admin-Token': ADMIN_HDR, 'content-type': 'application/json' }, body: JSON.stringify({ token: 'bad-token' }) }), env, ctx);
+    check('ms login/start 非法格式 → 400', bad.status === 400, `实际 ${bad.status}`);
+    const add = await worker.fetch(new Request('https://checkin.example.test/ms/api/login/start', { method: 'POST', headers: { 'X-Admin-Token': ADMIN_HDR, 'content-type': 'application/json' }, body: JSON.stringify({ token: 'ms-fresh-token-9999' }) }), env, ctx);
+    const added = await add.json();
+    check('ms login/start 合法 → 落库 ok + label 取邮箱前缀', add.status === 200 && added.ok === true && added.label === 'tester', JSON.stringify(added || {}));
+    const dup = await worker.fetch(new Request('https://checkin.example.test/ms/api/login/start', { method: 'POST', headers: { 'X-Admin-Token': ADMIN_HDR, 'content-type': 'application/json' }, body: JSON.stringify({ token: 'ms-fresh-token-9999' }) }), env, ctx);
+    const dupd = await dup.json();
+    check('ms 同 token 重复 → duplicate=true', dup.status === 200 && dupd.duplicate === true && dupd.id === added.id, JSON.stringify(dupd || {}));
+    const listRes2 = await worker.fetch(req('/ms/api/list', { 'X-Admin-Token': ADMIN_HDR }), env, ctx);
+    const list2 = await listRes2.json();
+    check('ms 落库后 list 计 2 个账号', list2.count === 2, `实际 ${list2.count}`);
+  } finally { globalThis.fetch = realFetch; }
 }
 
 console.log('== 10. mm「本次」列账本回填（被其它链路先领）==');
@@ -548,7 +610,77 @@ console.log('== 11. loomy 讯飞每日额度初始化 ==');
   });
   const recordsOk = () => jsonRes({ code: '000000', desc: '成功', data: { balance: 1000, dailyBalance: 5000, availableBalance: 6000, pageNo: 1, pageSize: 1, total: 1, list: [] } });
 
-  
+  try {
+    /* ── A. 归属日 = 今天 → 今日已签到（already-claimed）── */
+    globalThis.fetch = async (url) => {
+      const u = String(url instanceof Request ? url.url : url);
+      if (u.includes('/points/first-login')) return firstLogin(today);
+      if (u.includes('/points/records')) return recordsOk();
+      return jsonRes({});
+    };
+    await env.KV.put('loomy:index:accounts', JSON.stringify([{ id: 'lo-1', label: 'Loomy号', createdAt: Date.now() }]));
+    await env.KV.put('loomy:acct:lo-1', await sealLocal('loomy-signin/v1/account', { id: 'lo-1', label: 'Loomy号', accessToken: 'lo-tok-1234567890', expiresAt: Date.now() + 6 * 3600000 }));
+    const runRes = await worker.fetch(req('/loomy/api/run?force=1', { 'X-Admin-Token': ADMIN_HDR }, 'POST'), env, ctx);
+    const run = await runRes.json();
+    const r0 = run.results && run.results[0];
+    check('loomy 归属日=今天 → already-claimed', !!r0 && r0.state === 'already' && r0.kind === 'already-claimed', JSON.stringify(r0 || run));
+    const list = await (await worker.fetch(req('/loomy/api/list', { 'X-Admin-Token': ADMIN_HDR }), env, ctx)).json();
+    const row = list.accounts && list.accounts[0];
+    check('loomy list 回传 dailyQuota=5000 / dailyCycleDate=今天', !!row && row.dailyQuota === 5000 && row.dailyCycleDate === today, JSON.stringify(row || list));
+    check('loomy signedToday=true', !!row && row.signedToday === true, JSON.stringify(row || list));
+
+    /* ── B. 归属日 ≠ 今天（昨天）→ 未落到今日，算未完成 ── */
+    globalThis.fetch = async (url) => {
+      const u = String(url instanceof Request ? url.url : url);
+      if (u.includes('/points/first-login')) return firstLogin(yesterday);
+      if (u.includes('/points/records')) return recordsOk();
+      return jsonRes({});
+    };
+    await env.KV.put('loomy:acct:lo-1', await sealLocal('loomy-signin/v1/account', { id: 'lo-1', label: 'Loomy号', accessToken: 'lo-tok-1234567890', expiresAt: Date.now() + 6 * 3600000 }));
+    const run2 = await (await worker.fetch(req('/loomy/api/run?force=1', { 'X-Admin-Token': ADMIN_HDR }, 'POST'), env, ctx)).json();
+    const r1 = run2.results && run2.results[0];
+    check('loomy 归属日≠今天 → 未完成（failed）', !!r1 && r1.state === 'error' && r1.kind === 'failed', JSON.stringify(r1 || run2));
+    check('loomy 失败消息含归属日与今天', !!r1 && String(r1.msg || '').includes(yesterday) && String(r1.msg || '').includes(today), String((r1 || {}).msg));
+
+    /* ── C. 凭证失效 code=100002 → token_dead ── */
+    globalThis.fetch = async (url) => {
+      const u = String(url instanceof Request ? url.url : url);
+      if (u.includes('/points/first-login')) return jsonRes({ code: '100002', desc: '登录已失效' });
+      return jsonRes({});
+    };
+    await env.KV.put('loomy:acct:lo-1', await sealLocal('loomy-signin/v1/account', { id: 'lo-1', label: 'Loomy号', accessToken: 'lo-tok-1234567890', expiresAt: Date.now() + 6 * 3600000 }));
+    const run3 = await (await worker.fetch(req('/loomy/api/run?force=1', { 'X-Admin-Token': ADMIN_HDR }, 'POST'), env, ctx)).json();
+    const r2 = run3.results && run3.results[0];
+    check('loomy code=100002 → token_dead', !!r2 && r2.state === 'token_dead' && r2.kind === 'failed', JSON.stringify(r2 || run3));
+
+    /* ── D. 本地到期预检：expiresAt 不足 2 小时 → 不发上游请求，直接 token_dead ── */
+    await env.KV.put('loomy:acct:lo-1', await sealLocal('loomy-signin/v1/account', { id: 'lo-1', label: 'Loomy号', accessToken: 'lo-tok-1234567890', expiresAt: Date.now() + 600000 }));
+    let upstreamCalled = false;
+    globalThis.fetch = async (url) => { upstreamCalled = true; return jsonRes({}); };
+    const run4 = await (await worker.fetch(req('/loomy/api/run?force=1', { 'X-Admin-Token': ADMIN_HDR }, 'POST'), env, ctx)).json();
+    const r3 = run4.results && run4.results[0];
+    check('loomy 快到期 → token_dead 且不发上游请求', !!r3 && r3.state === 'token_dead' && upstreamCalled === false, JSON.stringify(r3 || run4));
+
+    /* ── E. 令牌录入：先验证再落库 + 同令牌去重 ── */
+    globalThis.fetch = async (url) => {
+      const u = String(url instanceof Request ? url.url : url);
+      if (u.includes('/points/records')) return recordsOk();
+      return jsonRes({});
+    };
+    const add = await worker.fetch(new Request('https://checkin.example.test/loomy/api/login/start', { method: 'POST', headers: { 'X-Admin-Token': ADMIN_HDR, 'content-type': 'application/json' }, body: JSON.stringify({ token: 'lo-fresh-token-9876543210', label: '新Loomy号' }) }), env, ctx);
+    const added = await add.json();
+    check('loomy login/start 合法 → 落库 ok', add.status === 200 && added.ok === true && added.label === '新Loomy号', JSON.stringify(added || {}));
+    const dup = await worker.fetch(new Request('https://checkin.example.test/loomy/api/login/start', { method: 'POST', headers: { 'X-Admin-Token': ADMIN_HDR, 'content-type': 'application/json' }, body: JSON.stringify({ token: 'lo-fresh-token-9876543210' }) }), env, ctx);
+    const dupd = await dup.json();
+    check('loomy 同令牌重复 → duplicate=true', dup.status === 200 && dupd.duplicate === true, JSON.stringify(dupd || {}));
+    const bad = await worker.fetch(new Request('https://checkin.example.test/loomy/api/login/start', { method: 'POST', headers: { 'X-Admin-Token': ADMIN_HDR, 'content-type': 'application/json' }, body: JSON.stringify({ token: 'short' }) }), env, ctx);
+    check('loomy login/start 非法令牌 → 400', bad.status === 400, `实际 ${bad.status}`);
+
+    /* ── F. 控制台页面含 Loomy tab / panel ── */
+    
+    
+    
+  } finally { globalThis.fetch = realFetch; }
 }
 
 console.log('== 12. 列表列对齐 MiniMax（连签/累计/本次）==');
@@ -630,6 +762,12 @@ console.log('== 12. 列表列对齐 MiniMax（连签/累计/本次）==');
   /* ── 五平台列序统一：余额 → 本次 → 连签 → 累计 → 上次运行 ── */
   
   
+
+  /* 前端列定义随 SPA 产物在部署期注入；公开快照只验后端数据契约（平台列表 / 账号字段） */
+  check('五平台后端路由健康', (await Promise.all(['trae', 'wb', 'mm', 'ms', 'loomy'].map(async (p) => {
+    const r = await worker.fetch(req(`/${p}/api/list`), env, ctx);
+    return r.status === 200 && (await r.json()).platform === p;
+  }))).every(Boolean));
 }
 
 console.log('== 13. 版本号占位符 + 部署脚本 ==');
