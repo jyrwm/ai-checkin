@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""MiniMax 设备码登录（直连版）+ 本机签到对照——用于验证设备授权链与签到入账。
+"""MiniMax 设备码登录（本机版）+ 本机签到对照——排查「Worker 换到的令牌链签到不落账」用（2026-12-19）。
 
 与 worker.js 的 mmDeviceAuthorize / mmPollDeviceOnce 同一套协议（RFC 8628 设备授权 + PKCE S256，
-client_id=mcode-public），区别只有一个：换令牌的出口是直连网络（不走 HTTP 代理）。
+client_id=mcode-public），区别只有一个：换令牌的出口是本机（直连家宽，不走本机代理）。
 
 用法:
   python3 mm_device_login.py start                              发起授权：打印验证码 + 授权链接，会话存 SESSION（600）
   python3 mm_device_login.py poll --save PATH [--max-wait 秒]    轮询到成功 / 过期；成功把 AT/RT 写入 PATH（600）
   python3 mm_device_login.py status PATH                         用 PATH 里的 AT 读签到面板与积分明细
-  python3 mm_device_login.py claim PATH                          用 PATH 里的 AT 直连签到一次并回查
+  python3 mm_device_login.py claim PATH                          用 PATH 里的 AT 从本机签到一次并回查
 
 日志不打印令牌。退出码：0 成功；2 发起失败；3 被拒绝；4 过期；5 等待超时；1 签到未落账。
 """
@@ -31,7 +31,7 @@ UA = 'MiniMax/5.2.1'
 TZ = 'timezone_id=Asia/Shanghai'
 SESSION = os.path.expanduser('~/.checkin/mm-device-login-session.json')
 
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # 直连出口，不吃 http(s)_proxy
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # 直连家宽，不吃 http(s)_proxy
 
 
 def b64url(b):
@@ -115,7 +115,7 @@ def cmd_poll(save, max_wait):
         err = b.get('error') if isinstance(b.get('error'), str) else ''
         if st == 200 and not bst and b.get('access_token'):
             exp = int(time.time() * 1000) + int(b.get('expires_in') or 0) * 1000
-            rec = {'source': 'mm_device_login.py (direct)', 'obtained_at': int(time.time() * 1000),
+            rec = {'source': '本机设备码登录（mm_device_login.py），出口=本机家宽', 'obtained_at': int(time.time() * 1000),
                    'access_token': b['access_token'], 'refresh_token': b.get('refresh_token'), 'expires_at': exp,
                    'token_type': b.get('token_type'), 'scope': b.get('scope')}
             write_private(save, rec)
